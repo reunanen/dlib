@@ -4691,6 +4691,98 @@ namespace
 
 // ----------------------------------------------------------------------------------------
 
+    // Sets the CPU convolution's band size for one scope, so that a failing test does not leave
+    // the later tests on the banded path.
+    struct conv_band_scope
+    {
+        explicit conv_band_scope(size_t band_floats) { cpu::set_conv_band_floats(band_floats); }
+        ~conv_band_scope() { cpu::set_conv_band_floats(0); }
+    };
+
+    // The banded forward convolution against the default one. They sum in different orders, so
+    // each output may differ by rounding: at most 1e-5 times the sum of the magnitudes that went
+    // into it. Bands split the output pixels only, never the channels.
+    void test_cpu_banded_conv_matches_default(
+        long num_samples,
+        long k,
+        long nr,
+        long nc,
+        long num_filters,
+        long filter_nr,
+        long filter_nc,
+        int stride_y,
+        int stride_x,
+        int padding_y,
+        int padding_x,
+        long band_pixels
+    )
+    {
+        print_spinner();
+        resizable_tensor data(num_samples, k, nr, nc);
+        resizable_tensor filters(num_filters, k, filter_nr, filter_nc);
+        dlib::rand rnd(num_samples*1000 + k*100 + nr + filter_nr + band_pixels);
+        const size_t band_floats = k*filter_nr*filter_nc*band_pixels;
+        fill_gaussian(data, rnd);
+        fill_gaussian(filters, rnd);
+
+        cpu::tensor_conv conv;
+        conv.setup(data, filters, stride_y, stride_x, padding_y, padding_x);
+        const long out_nr = 1+(nr+2*padding_y-filter_nr)/stride_y;
+        const long out_nc = 1+(nc+2*padding_x-filter_nc)/stride_x;
+
+        resizable_tensor abs_data(data), abs_filters(filters);
+        abs_data = abs(mat(data));
+        abs_filters = abs(mat(filters));
+        resizable_tensor magnitude(num_samples, num_filters, out_nr, out_nc);
+        conv(false, static_cast<tensor&>(magnitude), abs_data, abs_filters);
+
+        for (const bool add_to_output : {false, true})
+        {
+            resizable_tensor start(num_samples, num_filters, out_nr, out_nc);
+            fill_gaussian(start, rnd);
+            resizable_tensor expected(start);
+            resizable_tensor actual(start);
+            conv(add_to_output, static_cast<tensor&>(expected), data, filters);
+            {
+                conv_band_scope banded(band_floats);
+                conv(add_to_output, static_cast<tensor&>(actual), data, filters);
+            }
+
+            double worst = 0;
+            for (size_t i = 0; i < actual.size(); ++i)
+            {
+                const double scale = magnitude.host()[i] + (add_to_output ? std::abs(start.host()[i]) : 0.f);
+                worst = std::max(worst, std::abs(actual.host()[i] - expected.host()[i])/scale);
+            }
+            DLIB_TEST_MSG(worst <= 1e-5, "add_to_output " << add_to_output
+                << ", filter " << filter_nr << "x" << filter_nc << ", stride " << stride_y << "," << stride_x
+                << ", padding " << padding_y << "," << padding_x << ", band pixels " << band_pixels
+                << ", relative error " << worst);
+        }
+    }
+
+    void test_cpu_banded_conv_matches_default()
+    {
+        // Bands of 192 pixels, the narrowest, and of 576 start and end mid-row in these outputs
+        // (47 and 37 columns), and the last band is short. 1 << 20 pixels is a single band.
+        for (const long band_pixels : {192L, 576L, 1L << 20})
+        {
+            for (const long f : {1, 3, 5, 7})
+                for (const int stride : {1, 2, 3})
+                    for (int padding = 0; padding < std::min<long>(f, 4); ++padding)
+                        test_cpu_banded_conv_matches_default(1, 3, 61, 47, 4, f, f, stride, stride, padding, padding, band_pixels);
+
+            // non-square filters, strides and paddings, other channel counts, several samples
+            test_cpu_banded_conv_matches_default(1, 16, 40, 37, 5, 3, 5, 1, 2, 2, 1, band_pixels);
+            test_cpu_banded_conv_matches_default(3, 1, 40, 37, 2, 3, 3, 2, 1, 1, 0, band_pixels);
+            test_cpu_banded_conv_matches_default(3, 16, 40, 37, 6, 3, 5, 1, 1, 1, 2, band_pixels);
+            // fewer output pixels than one band
+            test_cpu_banded_conv_matches_default(1, 3, 9, 9, 2, 3, 3, 1, 1, 1, 1, band_pixels);
+        }
+    }
+
+// ----------------------------------------------------------------------------------------
+
     // cpu::mish and cpu::smelu as plain loops: their vectorised forms must give these bytes.
 
     float scalar_mish(float x)
@@ -4960,6 +5052,7 @@ namespace
         void perform_test()
         {
             test_cpu_conv_matches_reference();
+            test_cpu_banded_conv_matches_default();
             test_cpu_activations_match_scalar();
 
             dlog << LINFO << "NOW RUNNING TESTS WITH set_dnn_prefer_fastest_algorithms()";

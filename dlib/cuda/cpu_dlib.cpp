@@ -11,6 +11,7 @@
 #include "../threads.h"
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 
 #ifdef DLIB_USE_FMATH
@@ -2723,6 +2724,94 @@ namespace dlib
                     }
                 }
             }
+            std::atomic<size_t> conv_band_floats(0);
+
+            // A whole number of 192-pixel units, at least one: 192 is a multiple of the usual sgemm
+            // block widths, so no band ends in a narrow leftover block.
+            long conv_band_pixels(
+                size_t band_floats,
+                long taps,
+                long pixels
+            )
+            {
+                const long unit = 192;
+                const long units = std::max<long>(1, static_cast<long>(band_floats/(taps*unit)));
+                return std::min(pixels, units*unit);
+            }
+
+            // The im2col matrix of the output pixels [p0, p1) of the n-th sample, transposed: one
+            // row per filter tap, one column per pixel, so that a stride-1 row is copied whole.
+            void img2col_band(
+                float* t,
+                const tensor& data,
+                long n,
+                long out_nc,
+                long p0,
+                long p1,
+                long filter_nr,
+                long filter_nc,
+                long stride_y,
+                long stride_x,
+                long padding_y,
+                long padding_x
+            )
+            {
+                const float* const d = data.host() + data.k()*data.nr()*data.nc()*n;
+                const long data_nr = data.nr();
+                const long data_nc = data.nc();
+                const long taps = data.k()*filter_nr*filter_nc;
+                const long band = p1 - p0;
+                const long r0 = p0/out_nc;
+                const long r1 = (p1 - 1)/out_nc + 1;
+                for (long tap = 0; tap < taps; ++tap)
+                {
+                    const long x = tap % filter_nc;
+                    const long y = (tap / filter_nc) % filter_nr;
+                    const long k = tap / (filter_nc*filter_nr);
+                    // t0[p] is pixel p of this tap's row
+                    float* const t0 = t + tap*band - p0;
+                    // the output columns whose input column lies inside the image
+                    long c0 = 0;
+                    while (c0 < out_nc && c0*stride_x - padding_x + x < 0)
+                        ++c0;
+                    long c1 = out_nc;
+                    while (c1 > c0 && (c1-1)*stride_x - padding_x + x >= data_nc)
+                        --c1;
+                    for (long r = r0; r < r1; ++r)
+                    {
+                        // the part of output row r that is in the band
+                        const long cs = std::max<long>(0, p0 - r*out_nc);
+                        const long ce = std::min<long>(out_nc, p1 - r*out_nc);
+                        float* const row = t0 + r*out_nc;
+                        const long yy = r*stride_y - padding_y + y;
+                        if (yy < 0 || yy >= data_nr)
+                        {
+                            std::fill(row + cs, row + ce, 0.f);
+                            continue;
+                        }
+                        const float* const src = d + (k*data_nr + yy)*data_nc - padding_x + x;
+                        const long a0 = std::max(cs, std::min(c0, ce));
+                        const long a1 = std::max(a0, std::min(c1, ce));
+                        std::fill(row + cs, row + a0, 0.f);
+                        if (stride_x == 1)
+                            std::copy(src + a0, src + a1, row + a0);
+                        else
+                            for (long c = a0; c < a1; ++c)
+                                row[c] = src[c*stride_x];
+                        std::fill(row + a1, row + ce, 0.f);
+                    }
+                }
+            }
+        }
+
+        void set_conv_band_floats(size_t n)
+        {
+            conv_band_floats = n;
+        }
+
+        size_t get_conv_band_floats()
+        {
+            return conv_band_floats;
         }
 
         void tensor_conv::operator() (
@@ -2763,6 +2852,55 @@ namespace dlib
 
             const long temp_nr = output.nr()*output.nc();
             const long temp_nc = filters.k()*filters.nr()*filters.nc();
+
+            const size_t band_floats = conv_band_floats;
+            if (band_floats > 0)
+            {
+                const long pixels = temp_nr;
+                const long taps = temp_nc;
+                const long num_filters = filters.num_samples();
+                const long band_px = conv_band_pixels(band_floats, taps, pixels);
+                const float* const f = filters.host();
+                float* const out = output.host();
+
+                const auto do_sample = [&](long n)
+                {
+                    float* const cols = conv_scratch(band_px*(taps + num_filters));
+                    float* const band_out = cols + band_px*taps;
+                    float* const out_n = out + n*num_filters*pixels;
+                    for (long p0 = 0; p0 < pixels; p0 += band_px)
+                    {
+                        const long band = std::min(band_px, pixels - p0);
+                        img2col_band(cols, data, n, output.nc(), p0, p0 + band, filters.nr(), filters.nc(), last_stride_y, last_stride_x, last_padding_y, last_padding_x);
+                        // set_ptrm() takes no row stride, so the band's product goes to its own
+                        // buffer and is then copied into the output's columns.
+                        set_ptrm(band_out, num_filters, band) = mat(f, num_filters, taps)*mat(cols, taps, band);
+                        for (long i = 0; i < num_filters; ++i)
+                        {
+                            const float* const src = band_out + i*band;
+                            float* const dest = out_n + i*pixels + p0;
+                            if (add_to_output)
+                                for (long p = 0; p < band; ++p)
+                                    dest[p] += src[p];
+                            else
+                                std::copy(src, src + band, dest);
+                        }
+                    }
+                };
+
+                const long num_samples = data.num_samples();
+                if (num_samples == 1) // Avoid OpenMP overhead
+                {
+                    do_sample(0);
+                }
+                else
+                {
+#pragma omp parallel for
+                    for (long n = 0; n < num_samples; ++n)
+                        do_sample(n);
+                }
+                return;
+            }
 
             const auto do_work = [&](int n)
             {
