@@ -4524,8 +4524,8 @@ namespace
 
 // ----------------------------------------------------------------------------------------
 
-    // cpu::tensor_conv's results must not change by a single bit, so it is compared with the
-    // algorithm it had before: a fresh im2col matrix per sample and the same matrix products.
+    // Reference for cpu::tensor_conv, which must match it bit for bit: a fresh im2col matrix per
+    // sample and the same matrix products.
 
     void reference_img2col(
         matrix<float>& output,

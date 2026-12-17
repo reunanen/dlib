@@ -17,7 +17,7 @@
 #include "../external/fmath/fmath.hpp"
 #endif // DLIB_USE_FMATH
 
-#if defined(DLIB_USE_FMATH) && defined(__GNUC__) && defined(__x86_64__)
+#if defined(DLIB_USE_FMATH) && defined(__GNUC__) && defined(__x86_64__) && !defined(__FMA__)
 #define DLIB_CPU_AVX2_ACTIVATIONS
 #include <immintrin.h>
 #endif
@@ -39,7 +39,8 @@ namespace dlib
         namespace avx2
         {
             // The vector code below gives the scalar loops' results to the bit: it does the same
-            // operations in the same order, and no FMA, as the scalar code has none.
+            // operations in the same order, without FMA. Builds with FMA enabled may fuse the scalar
+            // code, so they keep the scalar loops.
 
             inline bool available()
             {
@@ -2600,6 +2601,9 @@ namespace dlib
                 thread_local size_t capacity = 0;
                 if (size > capacity)
                 {
+                    // Free the old block first to keep the peak low; a failed allocation must not
+                    // leave a stale capacity behind.
+                    capacity = 0;
                     buffer.reset();
                     buffer.reset(new float[size]);
                     capacity = size;
@@ -2719,27 +2723,6 @@ namespace dlib
                     }
                 }
             }
-        }
-
-        void img2col(
-            matrix<float>& output,
-            const tensor& data,
-            long n,
-            long filter_nr,
-            long filter_nc,
-            long stride_y,
-            long stride_x,
-            long padding_y,
-            long padding_x
-        )
-        {
-            const long out_nr = 1+(data.nr()+2*padding_y-filter_nr)/stride_y;
-            const long out_nc = 1+(data.nc()+2*padding_x-filter_nc)/stride_x;
-
-            output.set_size(out_nr*out_nc, 
-                            data.k()*filter_nr*filter_nc);
-            DLIB_CASSERT(output.size() != 0);
-            img2col(&output(0,0), data, n, filter_nr, filter_nc, stride_y, stride_x, padding_y, padding_x);
         }
 
         void tensor_conv::operator() (
@@ -2910,7 +2893,13 @@ namespace dlib
 
             const auto do_work = [&](int n, matrix<float>& temp)
             {
-                img2col(temp, data, n, filters_gradient.nr(), filters_gradient.nc(), last_stride_y, last_stride_x, last_padding_y, last_padding_x);
+                const long filter_nr = filters_gradient.nr();
+                const long filter_nc = filters_gradient.nc();
+                const long out_nr = 1+(data.nr()+2*last_padding_y-filter_nr)/last_stride_y;
+                const long out_nc = 1+(data.nc()+2*last_padding_x-filter_nc)/last_stride_x;
+                temp.set_size(out_nr*out_nc, data.k()*filter_nr*filter_nc);
+                DLIB_CASSERT(temp.size() != 0);
+                img2col(&temp(0,0), data, n, filter_nr, filter_nc, last_stride_y, last_stride_x, last_padding_y, last_padding_x);
             };
 
             if (num_samples == 1) // Avoid OpenMP overhead
