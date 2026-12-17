@@ -554,15 +554,6 @@ namespace dlib
 
     // -----------------------------------------------------------------------------------
 
-        // The forward convolution's band size, in floats of the im2col matrix. With 0, the
-        // default, each sample's whole im2col matrix is built and multiplied at once. With n > 0,
-        // the output pixels are taken in bands whose im2col part is about n floats, so that the
-        // band stays in cache; the sums then run in another order, and the results differ from
-        // those with 0 by rounding. Process-wide: set it once, before any convolution runs.
-        void set_conv_band_floats(size_t n);
-        size_t get_conv_band_floats();
-        constexpr size_t default_conv_band_floats = 128*1024;
-
         class tensor_conv
         {
         public:

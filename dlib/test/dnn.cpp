@@ -4695,13 +4695,28 @@ namespace
     // the later tests on the banded path.
     struct conv_band_scope
     {
-        explicit conv_band_scope(size_t band_floats) { cpu::set_conv_band_floats(band_floats); }
-        ~conv_band_scope() { cpu::set_conv_band_floats(0); }
+        explicit conv_band_scope(size_t band_floats) { set_dnn_conv_band_floats(band_floats); }
+        ~conv_band_scope() { set_dnn_conv_band_floats(0); }
     };
 
-    // The banded forward convolution against the default one. They sum in different orders, so
-    // each output may differ by rounding: at most 1e-5 times the sum of the magnitudes that went
-    // into it. Bands split the output pixels only, never the channels.
+    // The number of elements of expected and actual further apart than 1e-5 times the matching
+    // element of scale, the sum of the magnitudes that went into it. A NaN counts as apart, and a
+    // zero scale (a data element no filter window covers) needs an exact match.
+    long count_rounding_misses(const tensor& expected, const tensor& actual, const tensor& scale)
+    {
+        long misses = 0;
+        for (size_t i = 0; i < actual.size(); ++i)
+        {
+            const double err = std::abs(actual.host()[i] - expected.host()[i]);
+            if (!(err <= 1e-5*scale.host()[i]))
+                ++misses;
+        }
+        return misses;
+    }
+
+    // The banded forward convolution and gradient for data against the default ones. They sum in
+    // different orders, so each element may differ by rounding: at most 1e-5 times the sum of the
+    // magnitudes that went into it. Bands split the output pixels only, never the channels.
     void test_cpu_banded_conv_matches_default(
         long num_samples,
         long k,
@@ -4736,28 +4751,49 @@ namespace
         resizable_tensor magnitude(num_samples, num_filters, out_nr, out_nc);
         conv(false, static_cast<tensor&>(magnitude), abs_data, abs_filters);
 
+        resizable_tensor gradient_input(num_samples, num_filters, out_nr, out_nc);
+        fill_gaussian(gradient_input, rnd);
+        resizable_tensor abs_gradient_input(gradient_input);
+        abs_gradient_input = abs(mat(gradient_input));
+        resizable_tensor gradient_magnitude(num_samples, k, nr, nc);
+        conv.get_gradient_for_data(false, abs_gradient_input, abs_filters, gradient_magnitude);
+
         for (const bool add_to_output : {false, true})
         {
             resizable_tensor start(num_samples, num_filters, out_nr, out_nc);
             fill_gaussian(start, rnd);
             resizable_tensor expected(start);
             resizable_tensor actual(start);
+            resizable_tensor scale(magnitude);
+            if (add_to_output)
+                scale += abs(mat(start));
+
+            resizable_tensor gradient_start(num_samples, k, nr, nc);
+            fill_gaussian(gradient_start, rnd);
+            resizable_tensor expected_gradient(gradient_start);
+            resizable_tensor actual_gradient(gradient_start);
+            resizable_tensor gradient_scale(gradient_magnitude);
+            if (add_to_output)
+                gradient_scale += abs(mat(gradient_start));
+
             conv(add_to_output, static_cast<tensor&>(expected), data, filters);
+            conv.get_gradient_for_data(add_to_output, gradient_input, filters, expected_gradient);
             {
                 conv_band_scope banded(band_floats);
                 conv(add_to_output, static_cast<tensor&>(actual), data, filters);
+                conv.get_gradient_for_data(add_to_output, gradient_input, filters, actual_gradient);
             }
 
-            double worst = 0;
-            for (size_t i = 0; i < actual.size(); ++i)
-            {
-                const double scale = magnitude.host()[i] + (add_to_output ? std::abs(start.host()[i]) : 0.f);
-                worst = std::max(worst, std::abs(actual.host()[i] - expected.host()[i])/scale);
-            }
-            DLIB_TEST_MSG(worst <= 1e-5, "add_to_output " << add_to_output
+            const long misses = count_rounding_misses(expected, actual, scale);
+            DLIB_TEST_MSG(misses == 0, "forward, add_to_output " << add_to_output
                 << ", filter " << filter_nr << "x" << filter_nc << ", stride " << stride_y << "," << stride_x
                 << ", padding " << padding_y << "," << padding_x << ", band pixels " << band_pixels
-                << ", relative error " << worst);
+                << ", elements out of tolerance " << misses);
+            const long gradient_misses = count_rounding_misses(expected_gradient, actual_gradient, gradient_scale);
+            DLIB_TEST_MSG(gradient_misses == 0, "gradient for data, add_to_output " << add_to_output
+                << ", filter " << filter_nr << "x" << filter_nc << ", stride " << stride_y << "," << stride_x
+                << ", padding " << padding_y << "," << padding_x << ", band pixels " << band_pixels
+                << ", elements out of tolerance " << gradient_misses);
         }
     }
 

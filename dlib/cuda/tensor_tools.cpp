@@ -24,6 +24,13 @@ namespace dlib
             static std::atomic<bool> var(false);
             return var;
         }
+
+        std::atomic<size_t>& dnn_conv_band_floats_var (
+        )
+        {
+            static std::atomic<size_t> var(0);
+            return var;
+        }
     }
 
     bool dnn_prefer_fastest_algorithms (
@@ -55,6 +62,19 @@ namespace dlib
     )
     {
         dnn_choose_algos_per_input_shape() = choose_per_input_shape;
+    }
+
+    size_t dnn_conv_band_floats (
+    )
+    {
+        return dnn_conv_band_floats_var();
+    }
+
+    void set_dnn_conv_band_floats(
+        size_t band_floats
+    )
+    {
+        dnn_conv_band_floats_var() = band_floats;
     }
 }
 

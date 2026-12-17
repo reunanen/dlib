@@ -11,7 +11,6 @@
 #include "../threads.h"
 
 #include <algorithm>
-#include <atomic>
 #include <memory>
 
 #ifdef DLIB_USE_FMATH
@@ -2724,10 +2723,10 @@ namespace dlib
                     }
                 }
             }
-            std::atomic<size_t> conv_band_floats(0);
 
-            // A whole number of 192-pixel units, at least one: 192 is a multiple of the usual sgemm
-            // block widths, so no band ends in a narrow leftover block.
+            // A whole number of fixed 192-pixel units, so that every band but the last has the same
+            // width. At least one unit: bands never split the taps, so a layer with more than
+            // band_floats/192 taps gets bands of more than band_floats floats.
             long conv_band_pixels(
                 size_t band_floats,
                 long taps,
@@ -2768,50 +2767,104 @@ namespace dlib
                     const long x = tap % filter_nc;
                     const long y = (tap / filter_nc) % filter_nr;
                     const long k = tap / (filter_nc*filter_nr);
-                    // t0[p] is pixel p of this tap's row
-                    float* const t0 = t + tap*band - p0;
+                    const long sx = x - padding_x;
+                    float* const tap_row = t + tap*band;
                     // the output columns whose input column lies inside the image
                     long c0 = 0;
-                    while (c0 < out_nc && c0*stride_x - padding_x + x < 0)
+                    while (c0 < out_nc && c0*stride_x + sx < 0)
                         ++c0;
                     long c1 = out_nc;
-                    while (c1 > c0 && (c1-1)*stride_x - padding_x + x >= data_nc)
+                    while (c1 > c0 && (c1-1)*stride_x + sx >= data_nc)
                         --c1;
                     for (long r = r0; r < r1; ++r)
                     {
-                        // the part of output row r that is in the band
+                        // the part of output row r that is in the band; dest[c - cs] is column c
                         const long cs = std::max<long>(0, p0 - r*out_nc);
                         const long ce = std::min<long>(out_nc, p1 - r*out_nc);
-                        float* const row = t0 + r*out_nc;
+                        float* const dest = tap_row + (r*out_nc + cs - p0);
                         const long yy = r*stride_y - padding_y + y;
                         if (yy < 0 || yy >= data_nr)
                         {
-                            std::fill(row + cs, row + ce, 0.f);
+                            std::fill(dest, dest + (ce - cs), 0.f);
                             continue;
                         }
-                        const float* const src = d + (k*data_nr + yy)*data_nc - padding_x + x;
+                        const float* const src = d + (k*data_nr + yy)*data_nc;
                         const long a0 = std::max(cs, std::min(c0, ce));
                         const long a1 = std::max(a0, std::min(c1, ce));
-                        std::fill(row + cs, row + a0, 0.f);
-                        if (stride_x == 1)
-                            std::copy(src + a0, src + a1, row + a0);
-                        else
-                            for (long c = a0; c < a1; ++c)
-                                row[c] = src[c*stride_x];
-                        std::fill(row + a1, row + ce, 0.f);
+                        std::fill(dest, dest + (a0 - cs), 0.f);
+                        if (a0 < a1)
+                        {
+                            if (stride_x == 1)
+                                std::copy(src + (a0 + sx), src + (a1 + sx), dest + (a0 - cs));
+                            else
+                                for (long c = a0; c < a1; ++c)
+                                    dest[c - cs] = src[c*stride_x + sx];
+                        }
+                        std::fill(dest + (a1 - cs), dest + (ce - cs), 0.f);
                     }
                 }
             }
-        }
 
-        void set_conv_band_floats(size_t n)
-        {
-            conv_band_floats = n;
-        }
-
-        size_t get_conv_band_floats()
-        {
-            return conv_band_floats;
+            // Adds the rows of t, the im2col matrix of the output pixels [p0, p1) of the n-th
+            // sample, into d, that sample of the data gradient. Takes the pixels in the order
+            // col2img() does, so the additions into each element come in the same order.
+            void col2img_band(
+                const float* t,
+                float* d,
+                long data_k,
+                long data_nr,
+                long data_nc,
+                long out_nc,
+                long p0,
+                long p1,
+                long filter_nr,
+                long filter_nc,
+                long stride_y,
+                long stride_x,
+                long padding_y,
+                long padding_x
+            )
+            {
+                for (long p = p0; p < p1;)
+                {
+                    const long r = p/out_nc;
+                    const long ce = std::min<long>(out_nc, p1 - r*out_nc);
+                    const long ry = r*stride_y - padding_y;
+                    const bool rows_inside = ry >= 0 && ry + filter_nr <= data_nr;
+                    for (long c = p - r*out_nc; c < ce; ++c, ++p)
+                    {
+                        const long cx = c*stride_x - padding_x;
+                        if (rows_inside && cx >= 0 && cx + filter_nc <= data_nc)
+                        {
+                            for (long k = 0; k < data_k; ++k)
+                            {
+                                for (long y = 0; y < filter_nr; ++y)
+                                {
+                                    float* const row = d + (k*data_nr + ry+y)*data_nc + cx;
+                                    for (long x = 0; x < filter_nc; ++x)
+                                        row[x] += *t++;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            for (long k = 0; k < data_k; ++k)
+                            {
+                                for (long y = 0; y < filter_nr; ++y)
+                                {
+                                    const long yy = ry+y;
+                                    for (long x = 0; x < filter_nc; ++x, ++t)
+                                    {
+                                        const long xx = cx+x;
+                                        if (yy >= 0 && yy < data_nr && xx >= 0 && xx < data_nc)
+                                            d[(k*data_nr + yy)*data_nc + xx] += *t;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         void tensor_conv::operator() (
@@ -2853,32 +2906,31 @@ namespace dlib
             const long temp_nr = output.nr()*output.nc();
             const long temp_nc = filters.k()*filters.nr()*filters.nc();
 
-            const size_t band_floats = conv_band_floats;
+            const size_t band_floats = dnn_conv_band_floats();
             if (band_floats > 0)
             {
-                const long pixels = temp_nr;
-                const long taps = temp_nc;
+                // temp_nr is the output pixels and temp_nc the taps
                 const long num_filters = filters.num_samples();
-                const long band_px = conv_band_pixels(band_floats, taps, pixels);
+                const long band_px = conv_band_pixels(band_floats, temp_nc, temp_nr);
                 const float* const f = filters.host();
                 float* const out = output.host();
 
                 const auto do_sample = [&](long n)
                 {
-                    float* const cols = conv_scratch(band_px*(taps + num_filters));
-                    float* const band_out = cols + band_px*taps;
-                    float* const out_n = out + n*num_filters*pixels;
-                    for (long p0 = 0; p0 < pixels; p0 += band_px)
+                    float* const cols = conv_scratch(band_px*(temp_nc + num_filters));
+                    float* const band_out = cols + band_px*temp_nc;
+                    float* const out_n = out + n*num_filters*temp_nr;
+                    for (long p0 = 0; p0 < temp_nr; p0 += band_px)
                     {
-                        const long band = std::min(band_px, pixels - p0);
+                        const long band = std::min(band_px, temp_nr - p0);
                         img2col_band(cols, data, n, output.nc(), p0, p0 + band, filters.nr(), filters.nc(), last_stride_y, last_stride_x, last_padding_y, last_padding_x);
                         // set_ptrm() takes no row stride, so the band's product goes to its own
                         // buffer and is then copied into the output's columns.
-                        set_ptrm(band_out, num_filters, band) = mat(f, num_filters, taps)*mat(cols, taps, band);
+                        set_ptrm(band_out, num_filters, band) = mat(f, num_filters, temp_nc)*mat(cols, temp_nc, band);
                         for (long i = 0; i < num_filters; ++i)
                         {
                             const float* const src = band_out + i*band;
-                            float* const dest = out_n + i*pixels + p0;
+                            float* const dest = out_n + i*temp_nr + p0;
                             if (add_to_output)
                                 for (long p = 0; p < band; ++p)
                                     dest[p] += src[p];
@@ -2981,6 +3033,47 @@ namespace dlib
 
             const long temp_nr = gradient_input.nr()*gradient_input.nc();
             const long temp_nc = filters.k()*filters.nr()*filters.nc();
+
+            const size_t band_floats = dnn_conv_band_floats();
+            if (band_floats > 0)
+            {
+                // temp_nr is the gradient input's pixels and temp_nc the taps
+                const long num_filters = gradient_input.k();
+                const long band_px = conv_band_pixels(band_floats, temp_nc, temp_nr);
+                const float* const gi = gradient_input.host();
+                const float* const f = filters.host();
+                float* const dg = data_gradient.host();
+                const long data_k = data_gradient.k();
+                const long data_nr = data_gradient.nr();
+                const long data_nc = data_gradient.nc();
+
+                const auto do_sample = [&](long n)
+                {
+                    float* const temp = conv_scratch(band_px*temp_nc);
+                    const float* const gi_n = gi + n*num_filters*temp_nr;
+                    float* const dg_n = dg + n*data_k*data_nr*data_nc;
+                    for (long p0 = 0; p0 < temp_nr; p0 += band_px)
+                    {
+                        const long band = std::min(band_px, temp_nr - p0);
+                        set_ptrm(temp, band, temp_nc) = trans(mat(gi_n + p0, num_filters, band, temp_nr))*mat(f, num_filters, temp_nc);
+                        col2img_band(temp, dg_n, data_k, data_nr, data_nc, gradient_input.nc(), p0, p0 + band, filters.nr(), filters.nc(), last_stride_y, last_stride_x, last_padding_y, last_padding_x);
+                    }
+                };
+
+                // samples write disjoint parts of data_gradient
+                const long num_samples = gradient_input.num_samples();
+                if (num_samples == 1) // Avoid OpenMP overhead
+                {
+                    do_sample(0);
+                }
+                else
+                {
+#pragma omp parallel for
+                    for (long n = 0; n < num_samples; ++n)
+                        do_sample(n);
+                }
+                return;
+            }
 
             const auto do_work = [&](int n)
             {
