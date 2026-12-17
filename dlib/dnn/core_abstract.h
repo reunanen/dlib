@@ -250,8 +250,7 @@ namespace dlib
 
     constexpr size_t recommended_dnn_conv_band_floats = 128*1024;
     /*!
-        A suggested value for set_dnn_conv_band_floats(): 512 KB of im2col per band, the size
-        the CPU benchmarks were run with.
+        A suggested value for set_dnn_conv_band_floats(): 512 KB of im2col per band.
     !*/
 
 // ----------------------------------------------------------------------------------------
