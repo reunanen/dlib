@@ -163,6 +163,13 @@ add_executable(${target_name} main.cpp tester.cpp
    ffmpeg.cpp
 )
 
+# A CI with a time limit can build only the tests it runs, e.g. -DDTEST_ONLY_SOURCES=dnn.cpp for
+# dtest --test_dnn.  Replacing the list here keeps the list above as upstream has it.
+set(DTEST_ONLY_SOURCES "" CACHE STRING "Test sources to build instead of all of them, separated by ;")
+if (DTEST_ONLY_SOURCES)
+   set_property(TARGET ${target_name} PROPERTY SOURCES main.cpp tester.cpp ${DTEST_ONLY_SOURCES})
+endif()
+
 get_filename_component(DLIB_FFMPEG_DATA ${CMAKE_SOURCE_DIR}/ffmpeg_data/details.cfg REALPATH)
 target_compile_definitions(${target_name} PRIVATE DLIB_FFMPEG_DATA="${DLIB_FFMPEG_DATA}")
 
