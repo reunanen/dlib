@@ -10,13 +10,21 @@
 #include "../image_transforms/interpolation.h"
 #include "../threads.h"
 
+#include <algorithm>
+#include <memory>
+
 #ifdef DLIB_USE_FMATH
 #include "../external/fmath/fmath.hpp"
 #endif // DLIB_USE_FMATH
 
+#if defined(DLIB_USE_FMATH) && defined(__GNUC__) && defined(__x86_64__) && !defined(__FMA__)
+#define DLIB_CPU_AVX2_ACTIVATIONS
+#include <immintrin.h>
+#endif
+
 namespace dlib
 {
-    namespace cpu 
+    namespace cpu
     {
 
         namespace exp =
@@ -26,6 +34,75 @@ namespace dlib
             std
 #endif // DLIB_USE_FMATH
             ;
+
+#ifdef DLIB_CPU_AVX2_ACTIVATIONS
+        namespace avx2
+        {
+            // The vector code below gives the scalar loops' results to the bit: it does the same
+            // operations in the same order, without FMA. Builds with FMA enabled may fuse the scalar
+            // code, so they keep the scalar loops.
+
+            inline bool available()
+            {
+                static const bool has_avx2 = (__builtin_cpu_init(), __builtin_cpu_supports("avx2"));
+                return has_avx2;
+            }
+
+            // Returns how many leading elements it did: the rest do not fill eight lanes.
+            __attribute__((target("avx2"))) inline size_t mish(float* d, const float* s, size_t n)
+            {
+                using namespace fmath::local;
+                const ExpVar<>& ev = C<>::expVar;
+                const __m256 max_x = _mm256_set1_ps(ev.maxX[0]);
+                const __m256 min_x = _mm256_set1_ps(ev.minX[0]);
+                const __m256 a = _mm256_set1_ps(ev.a[0]);
+                const __m256 b = _mm256_set1_ps(ev.b[0]);
+                const __m256 one = _mm256_set1_ps(1.0f);
+                const __m256 two = _mm256_set1_ps(2.0f);
+                const __m256i mask_s = _mm256_set1_epi32(mask(ev.s));
+                const __m256i i127s = _mm256_set1_epi32(127 << ev.s);
+                size_t i = 0;
+                for (; i + 8 <= n; i += 8)
+                {
+                    // fmath::exp
+                    const __m256 x = _mm256_loadu_ps(s + i);
+                    const __m256 xc = _mm256_max_ps(_mm256_min_ps(x, max_x), min_x);
+                    const __m256i r = _mm256_cvtps_epi32(_mm256_mul_ps(xc, a));
+                    const __m256 t = _mm256_add_ps(one, _mm256_sub_ps(xc, _mm256_mul_ps(_mm256_cvtepi32_ps(r), b)));
+                    const __m256i v = _mm256_and_si256(r, mask_s);
+                    const __m256i u = _mm256_slli_epi32(_mm256_srli_epi32(_mm256_add_epi32(r, i127s), ev.s), 23);
+                    const __m256i tbl = _mm256_i32gather_epi32(reinterpret_cast<const int*>(ev.tbl), v, 4);
+                    const __m256 e = _mm256_mul_ps(t, _mm256_castsi256_ps(_mm256_or_si256(u, tbl)));
+                    // mish
+                    const __m256 delta = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(two, e), _mm256_mul_ps(e, e)), two);
+                    _mm256_storeu_ps(d + i, _mm256_sub_ps(x, _mm256_div_ps(_mm256_mul_ps(two, x), delta)));
+                }
+                return i;
+            }
+
+            // Returns how many leading elements it did: the rest do not fill eight lanes.
+            __attribute__((target("avx2"))) inline size_t smelu(float* d, const float* s, size_t n, float beta)
+            {
+                const __m256 b = _mm256_set1_ps(beta);
+                const __m256 minus_b = _mm256_set1_ps(-beta);
+                const __m256 four_b = _mm256_set1_ps(4 * beta);
+                const __m256 zero = _mm256_setzero_ps();
+                size_t i = 0;
+                for (; i + 8 <= n; i += 8)
+                {
+                    const __m256 x = _mm256_loadu_ps(s + i);
+                    const __m256 x_plus_b = _mm256_add_ps(x, b);
+                    const __m256 quadratic = _mm256_div_ps(_mm256_mul_ps(x_plus_b, x_plus_b), four_b);
+                    // ordered comparisons, false for NaN, as in the scalar code
+                    const __m256 at_least_b = _mm256_cmp_ps(x, b, _CMP_GE_OQ);
+                    const __m256 at_most_minus_b = _mm256_cmp_ps(x, minus_b, _CMP_LE_OQ);
+                    const __m256 result = _mm256_blendv_ps(_mm256_blendv_ps(quadratic, zero, at_most_minus_b), x, at_least_b);
+                    _mm256_storeu_ps(d + i, result);
+                }
+                return i;
+            }
+        }
+#endif // DLIB_CPU_AVX2_ACTIVATIONS
 
     // -----------------------------------------------------------------------------------
 
@@ -1655,7 +1732,12 @@ namespace dlib
         {
             const auto d = dest.host_write_only();
             const auto s = src.host();
-            for (size_t i = 0; i < src.size(); ++i)
+            size_t i = 0;
+#ifdef DLIB_CPU_AVX2_ACTIVATIONS
+            if (avx2::available())
+                i = avx2::mish(d, s, src.size());
+#endif
+            for (; i < src.size(); ++i)
             {
                 const auto e = exp::exp(s[i]);
                 const auto delta = 2*e + e*e + 2;
@@ -2014,7 +2096,12 @@ namespace dlib
         {
             const float* s = src.host();
             float* d = dest.host();
-            for (size_t i = 0; i < dest.size(); ++i)
+            size_t i = 0;
+#ifdef DLIB_CPU_AVX2_ACTIVATIONS
+            if (avx2::available())
+                i = avx2::smelu(d, s, dest.size(), beta);
+#endif
+            for (; i < dest.size(); ++i)
             {
                 if (s[i] >= beta)
                     d[i] = s[i];
@@ -2503,99 +2590,134 @@ namespace dlib
     // ------------------------------------------------------------------------------------
     // ------------------------------------------------------------------------------------
 
-        void img2col(
-            matrix<float>& output,
-            const tensor& data,
-            long n,
-            long filter_nr,
-            long filter_nc,
-            long stride_y,
-            long stride_x,
-            long padding_y,
-            long padding_x
-        )
+        namespace
         {
-            const auto d = data.host() + data.k()*data.nr()*data.nc()*n;
-            const rectangle boundary = get_rect(data);
-
-            const long out_nr = 1+(data.nr()+2*padding_y-filter_nr)/stride_y;
-            const long out_nc = 1+(data.nc()+2*padding_x-filter_nc)/stride_x;
-
-            output.set_size(out_nr*out_nc, 
-                            data.k()*filter_nr*filter_nc);
-            DLIB_CASSERT(output.size() != 0);
-            float* t = &output(0,0);
-
-            // now fill in the Toeplitz output matrix for the n-th sample in data.  
-            long cnt = 0;
-            const long max_r = data.nr() + padding_y-(filter_nr-1);
-            const long max_c = data.nc() + padding_x-(filter_nc-1);
-            const auto data_nr = data.nr();
-            const auto data_nc = data.nc();
-            for (long r = -padding_y; r < max_r; r+=stride_y)
+            // Kept between calls, so that a convolution does not allocate and page in its im2col
+            // matrix each time. One per thread, so that the sample loops below can run in parallel.
+            // Never zero-filled: every user writes all of what it reads.
+            float* conv_scratch(size_t size)
             {
-                for (long c = -padding_x; c < max_c; c+=stride_x)
+                thread_local std::unique_ptr<float[]> buffer;
+                thread_local size_t capacity = 0;
+                if (size > capacity)
                 {
-                    for (long k = 0; k < data.k(); ++k)
+                    // Free the old block first to keep the peak low; a failed allocation must not
+                    // leave a stale capacity behind.
+                    capacity = 0;
+                    buffer.reset();
+                    buffer.reset(new float[size]);
+                    capacity = size;
+                }
+                return buffer.get();
+            }
+
+            // The Toeplitz matrix of the n-th sample in data: one row per output pixel, one column per
+            // filter tap. Windows inside the image are copied a filter row at a time; only windows
+            // on the border check each tap.
+            void img2col(
+                float* t,
+                const tensor& data,
+                long n,
+                long filter_nr,
+                long filter_nc,
+                long stride_y,
+                long stride_x,
+                long padding_y,
+                long padding_x
+            )
+            {
+                const auto d = data.host() + data.k()*data.nr()*data.nc()*n;
+                const auto data_k = data.k();
+                const auto data_nr = data.nr();
+                const auto data_nc = data.nc();
+                const long max_r = data_nr + padding_y-(filter_nr-1);
+                const long max_c = data_nc + padding_x-(filter_nc-1);
+                for (long r = -padding_y; r < max_r; r+=stride_y)
+                {
+                    const bool rows_inside = r >= 0 && r + filter_nr <= data_nr;
+                    for (long c = -padding_x; c < max_c; c+=stride_x)
                     {
-                        for (long y = 0; y < filter_nr; ++y)
+                        if (rows_inside && c >= 0 && c + filter_nc <= data_nc)
                         {
-                            for (long x = 0; x < filter_nc; ++x)
+                            for (long k = 0; k < data_k; ++k)
                             {
-                                DLIB_ASSERT(cnt < output.size());
-                                long xx = c+x;
-                                long yy = r+y;
-                                if (boundary.contains(xx,yy))
-                                    *t = d[(k*data_nr + yy)*data_nc + xx];
-                                else
-                                    *t = 0;
-                                ++t;
-                                ++cnt;
+                                for (long y = 0; y < filter_nr; ++y)
+                                {
+                                    const float* const row = d + (k*data_nr + r+y)*data_nc + c;
+                                    t = std::copy(row, row + filter_nc, t);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            for (long k = 0; k < data_k; ++k)
+                            {
+                                for (long y = 0; y < filter_nr; ++y)
+                                {
+                                    const long yy = r+y;
+                                    for (long x = 0; x < filter_nc; ++x)
+                                    {
+                                        const long xx = c+x;
+                                        *t++ = (yy >= 0 && yy < data_nr && xx >= 0 && xx < data_nc) ? d[(k*data_nr + yy)*data_nc + xx] : 0;
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        void col2img(
-            const matrix<float>& output,
-            tensor& data,
-            long n,
-            long filter_nr,
-            long filter_nc,
-            long stride_y,
-            long stride_x,
-            long padding_y,
-            long padding_x
-        )
-        {
-            const auto d = data.host() + data.k()*data.nr()*data.nc()*n;
-            const rectangle boundary = get_rect(data);
-
-            DLIB_CASSERT(output.size() != 0);
-            const float* t = &output(0,0);
-
-            // now fill in the Toeplitz output matrix for the n-th sample in data.  
-            const long max_r = data.nr() + padding_y-(filter_nr-1);
-            const long max_c = data.nc() + padding_x-(filter_nc-1);
-            const auto data_nr = data.nr();
-            const auto data_nc = data.nc();
-            for (long r = -padding_y; r < max_r; r+=stride_y)
+            // Adds the Toeplitz matrix t back into the n-th sample of data, the inverse of img2col().
+            // The additions into each element come in the same order whichever path takes them.
+            void col2img(
+                const float* t,
+                tensor& data,
+                long n,
+                long filter_nr,
+                long filter_nc,
+                long stride_y,
+                long stride_x,
+                long padding_y,
+                long padding_x
+            )
             {
-                for (long c = -padding_x; c < max_c; c+=stride_x)
+                const auto d = data.host() + data.k()*data.nr()*data.nc()*n;
+                const auto data_k = data.k();
+                const auto data_nr = data.nr();
+                const auto data_nc = data.nc();
+                const long max_r = data_nr + padding_y-(filter_nr-1);
+                const long max_c = data_nc + padding_x-(filter_nc-1);
+                for (long r = -padding_y; r < max_r; r+=stride_y)
                 {
-                    for (long k = 0; k < data.k(); ++k)
+                    const bool rows_inside = r >= 0 && r + filter_nr <= data_nr;
+                    for (long c = -padding_x; c < max_c; c+=stride_x)
                     {
-                        for (long y = 0; y < filter_nr; ++y)
+                        if (rows_inside && c >= 0 && c + filter_nc <= data_nc)
                         {
-                            for (long x = 0; x < filter_nc; ++x)
+                            for (long k = 0; k < data_k; ++k)
                             {
-                                long xx = c+x;
-                                long yy = r+y;
-                                if (boundary.contains(xx,yy))
-                                    d[(k*data_nr + yy)*data_nc + xx] += *t;
-                                ++t;
+                                for (long y = 0; y < filter_nr; ++y)
+                                {
+                                    float* const row = d + (k*data_nr + r+y)*data_nc + c;
+                                    for (long x = 0; x < filter_nc; ++x)
+                                        row[x] += *t++;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            for (long k = 0; k < data_k; ++k)
+                            {
+                                for (long y = 0; y < filter_nr; ++y)
+                                {
+                                    const long yy = r+y;
+                                    for (long x = 0; x < filter_nc; ++x, ++t)
+                                    {
+                                        const long xx = c+x;
+                                        if (yy >= 0 && yy < data_nr && xx >= 0 && xx < data_nc)
+                                            d[(k*data_nr + yy)*data_nc + xx] += *t;
+                                    }
+                                }
                             }
                         }
                     }
@@ -2639,34 +2761,36 @@ namespace dlib
             DLIB_CASSERT(output.nr() == 1+(data.nr()+2*last_padding_y-filters.nr())/last_stride_y);
             DLIB_CASSERT(output.nc() == 1+(data.nc()+2*last_padding_x-filters.nc())/last_stride_x);
 
-            const auto do_work = [&](int n, matrix<float>& temp)
+            const long temp_nr = output.nr()*output.nc();
+            const long temp_nc = filters.k()*filters.nr()*filters.nc();
+
+            const auto do_work = [&](int n)
             {
+                float* const temp = conv_scratch(temp_nr*temp_nc);
                 img2col(temp, data, n, filters.nr(), filters.nc(), last_stride_y, last_stride_x, last_padding_y, last_padding_x);
+                return temp;
             };
 
-            const auto update_output = [&](int n, const matrix<float>& temp)
+            const auto update_output = [&](int n, const float* temp)
             {
                 if (add_to_output)
-                    output.add_to_sample(n, mat(filters)*trans(temp));
+                    output.add_to_sample(n, mat(filters)*trans(mat(temp, temp_nr, temp_nc)));
                 else 
-                    output.set_sample(n, mat(filters)*trans(temp));
+                    output.set_sample(n, mat(filters)*trans(mat(temp, temp_nr, temp_nc)));
             };
 
             const int num_samples = data.num_samples();
 
             if (num_samples == 1) // Avoid OpenMP overhead
             {
-                matrix<float> temp;
-                do_work(0, temp);
-                update_output(0, temp);
+                update_output(0, do_work(0));
             }
             else
             {
 #pragma omp parallel for
                 for (int n = 0; n < num_samples; ++n)
                 {
-                    thread_local matrix<float> temp;
-                    do_work(n, temp);
+                    const float* const temp = do_work(n);
 #pragma omp critical
                     update_output(n, temp);
                 }
@@ -2717,13 +2841,17 @@ namespace dlib
             if (!add_to_output)
                 data_gradient = 0;
 
-            const auto do_work = [&](int n, matrix<float>& temp)
+            const long temp_nr = gradient_input.nr()*gradient_input.nc();
+            const long temp_nc = filters.k()*filters.nr()*filters.nc();
+
+            const auto do_work = [&](int n)
             {
                 auto gi = mat(gradient_input.host()+gradient_input.k()*gradient_input.nr()*gradient_input.nc()*n,
                               gradient_input.k(),
                               gradient_input.nr()*gradient_input.nc());
 
-                temp = trans(gi)*mat(filters);
+                float* const temp = conv_scratch(temp_nr*temp_nc);
+                set_ptrm(temp, temp_nr, temp_nc) = trans(gi)*mat(filters);
                 col2img(temp, data_gradient, n, filters.nr(), filters.nc(), last_stride_y, last_stride_x, last_padding_y, last_padding_x);
             };
 
@@ -2731,16 +2859,14 @@ namespace dlib
 
             if (num_samples == 1) // Avoid OpenMP overhead
             {
-                matrix<float> temp;
-                do_work(0, temp);
+                do_work(0);
             }
             else
             {
 #pragma omp parallel for
                 for (int n = 0; n < num_samples; ++n)
                 {
-                    thread_local matrix<float> temp;
-                    do_work(n, temp);
+                    do_work(n);
                 }
             }
         }
@@ -2767,7 +2893,13 @@ namespace dlib
 
             const auto do_work = [&](int n, matrix<float>& temp)
             {
-                img2col(temp, data, n, filters_gradient.nr(), filters_gradient.nc(), last_stride_y, last_stride_x, last_padding_y, last_padding_x);
+                const long filter_nr = filters_gradient.nr();
+                const long filter_nc = filters_gradient.nc();
+                const long out_nr = 1+(data.nr()+2*last_padding_y-filter_nr)/last_stride_y;
+                const long out_nc = 1+(data.nc()+2*last_padding_x-filter_nc)/last_stride_x;
+                temp.set_size(out_nr*out_nc, data.k()*filter_nr*filter_nc);
+                DLIB_CASSERT(temp.size() != 0);
+                img2col(&temp(0,0), data, n, filter_nr, filter_nc, last_stride_y, last_stride_x, last_padding_y, last_padding_x);
             };
 
             if (num_samples == 1) // Avoid OpenMP overhead

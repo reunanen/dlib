@@ -9,8 +9,14 @@
 #include <vector>
 #include <random>
 #include <numeric>
+#include <cstring>
+#include <iomanip>
+#include <limits>
 #include "../dnn.h"
 #include "../dnn/find_optimal_threshold.h"
+#ifdef DLIB_USE_FMATH
+#include "../external/fmath/fmath.hpp"
+#endif
 
 #include "tester.h"
 
@@ -4518,6 +4524,325 @@ namespace
 
 // ----------------------------------------------------------------------------------------
 
+    // Reference for cpu::tensor_conv, which must match it bit for bit: a fresh im2col matrix per
+    // sample and the same matrix products.
+
+    void reference_img2col(
+        matrix<float>& output,
+        const tensor& data,
+        long n,
+        long filter_nr,
+        long filter_nc,
+        long stride_y,
+        long stride_x,
+        long padding_y,
+        long padding_x
+    )
+    {
+        const auto d = data.host() + data.k()*data.nr()*data.nc()*n;
+        const rectangle boundary = get_rect(data);
+
+        const long out_nr = 1+(data.nr()+2*padding_y-filter_nr)/stride_y;
+        const long out_nc = 1+(data.nc()+2*padding_x-filter_nc)/stride_x;
+
+        output.set_size(out_nr*out_nc, data.k()*filter_nr*filter_nc);
+        float* t = &output(0,0);
+
+        const long max_r = data.nr() + padding_y-(filter_nr-1);
+        const long max_c = data.nc() + padding_x-(filter_nc-1);
+        for (long r = -padding_y; r < max_r; r+=stride_y)
+            for (long c = -padding_x; c < max_c; c+=stride_x)
+                for (long k = 0; k < data.k(); ++k)
+                    for (long y = 0; y < filter_nr; ++y)
+                        for (long x = 0; x < filter_nc; ++x)
+                        {
+                            const long xx = c+x;
+                            const long yy = r+y;
+                            *t++ = boundary.contains(xx,yy) ? d[(k*data.nr() + yy)*data.nc() + xx] : 0;
+                        }
+    }
+
+    void reference_col2img(
+        const matrix<float>& output,
+        tensor& data,
+        long n,
+        long filter_nr,
+        long filter_nc,
+        long stride_y,
+        long stride_x,
+        long padding_y,
+        long padding_x
+    )
+    {
+        const auto d = data.host() + data.k()*data.nr()*data.nc()*n;
+        const rectangle boundary = get_rect(data);
+        const float* t = &output(0,0);
+
+        const long max_r = data.nr() + padding_y-(filter_nr-1);
+        const long max_c = data.nc() + padding_x-(filter_nc-1);
+        for (long r = -padding_y; r < max_r; r+=stride_y)
+            for (long c = -padding_x; c < max_c; c+=stride_x)
+                for (long k = 0; k < data.k(); ++k)
+                    for (long y = 0; y < filter_nr; ++y)
+                        for (long x = 0; x < filter_nc; ++x, ++t)
+                        {
+                            const long xx = c+x;
+                            const long yy = r+y;
+                            if (boundary.contains(xx,yy))
+                                d[(k*data.nr() + yy)*data.nc() + xx] += *t;
+                        }
+    }
+
+    // tensor_rand::fill_gaussian() needs an even size, and these tensors have any size
+    void fill_gaussian(tensor& t, dlib::rand& rnd)
+    {
+        for (auto& x : t)
+            x = rnd.get_random_gaussian();
+    }
+
+    bool have_same_bytes(const tensor& a, const tensor& b)
+    {
+        return have_same_dimensions(a,b) && std::memcmp(a.host(), b.host(), a.size()*sizeof(float)) == 0;
+    }
+
+    void test_cpu_conv_matches_reference(
+        long num_samples,
+        long k,
+        long nr,
+        long nc,
+        long num_filters,
+        long filter_nr,
+        long filter_nc,
+        int stride_y,
+        int stride_x,
+        int padding_y,
+        int padding_x
+    )
+    {
+        print_spinner();
+        resizable_tensor data(num_samples, k, nr, nc);
+        resizable_tensor filters(num_filters, k, filter_nr, filter_nc);
+        dlib::rand rnd(num_samples*1000 + k*100 + nr + filter_nr);
+        fill_gaussian(data, rnd);
+        fill_gaussian(filters, rnd);
+
+        cpu::tensor_conv conv;
+        conv.setup(data, filters, stride_y, stride_x, padding_y, padding_x);
+        const long out_nr = 1+(nr+2*padding_y-filter_nr)/stride_y;
+        const long out_nc = 1+(nc+2*padding_x-filter_nc)/stride_x;
+
+        for (const bool add_to_output : {false, true})
+        {
+            resizable_tensor expected(num_samples, num_filters, out_nr, out_nc);
+            fill_gaussian(expected, rnd);
+            resizable_tensor actual(expected);
+            for (long n = 0; n < num_samples; ++n)
+            {
+                matrix<float> temp;
+                reference_img2col(temp, data, n, filter_nr, filter_nc, stride_y, stride_x, padding_y, padding_x);
+                if (add_to_output)
+                    expected.add_to_sample(n, mat(filters)*trans(temp));
+                else
+                    expected.set_sample(n, mat(filters)*trans(temp));
+            }
+            conv(add_to_output, static_cast<tensor&>(actual), data, filters);
+            DLIB_TEST_MSG(have_same_bytes(expected, actual), "forward, add_to_output " << add_to_output
+                << ", filter " << filter_nr << "x" << filter_nc << ", stride " << stride_y << "," << stride_x
+                << ", padding " << padding_y << "," << padding_x << ", max error " << max(abs(mat(expected)-mat(actual))));
+
+            resizable_tensor gradient_input(num_samples, num_filters, out_nr, out_nc);
+            fill_gaussian(gradient_input, rnd);
+            resizable_tensor expected_gradient(num_samples, k, nr, nc);
+            fill_gaussian(expected_gradient, rnd);
+            resizable_tensor actual_gradient(expected_gradient);
+            if (!add_to_output)
+                expected_gradient = 0;
+            for (long n = 0; n < num_samples; ++n)
+            {
+                const auto gi = mat(gradient_input.host()+num_filters*out_nr*out_nc*n, num_filters, out_nr*out_nc);
+                const matrix<float> temp = trans(gi)*mat(filters);
+                reference_col2img(temp, expected_gradient, n, filter_nr, filter_nc, stride_y, stride_x, padding_y, padding_x);
+            }
+            conv.get_gradient_for_data(add_to_output, gradient_input, filters, actual_gradient);
+            DLIB_TEST_MSG(have_same_bytes(expected_gradient, actual_gradient), "gradient for data, add_to_output " << add_to_output
+                << ", filter " << filter_nr << "x" << filter_nc << ", stride " << stride_y << "," << stride_x
+                << ", padding " << padding_y << "," << padding_x << ", max error " << max(abs(mat(expected_gradient)-mat(actual_gradient))));
+        }
+    }
+
+    void test_cpu_conv_matches_reference()
+    {
+        for (const long f : {1, 3, 5, 7})
+            for (const int stride : {1, 2, 3})
+                for (int padding = 0; padding < std::min<long>(f, 4); ++padding)
+                    test_cpu_conv_matches_reference(1, 3, 13, 9, 4, f, f, stride, stride, padding, padding);
+
+        // non-square filters, strides and paddings, other channel counts, several samples
+        test_cpu_conv_matches_reference(1, 16, 11, 17, 5, 3, 5, 1, 2, 2, 1);
+        test_cpu_conv_matches_reference(2, 1, 8, 8, 2, 3, 3, 2, 1, 1, 0);
+        test_cpu_conv_matches_reference(3, 3, 12, 10, 6, 5, 5, 2, 2, 2, 2);
+        test_cpu_conv_matches_reference(3, 16, 9, 9, 3, 7, 3, 3, 1, 3, 2);
+
+        // one thread's buffer, kept between calls: smaller, then larger, then smaller again
+        test_cpu_conv_matches_reference(1, 1, 5, 5, 1, 3, 3, 1, 1, 1, 1);
+        test_cpu_conv_matches_reference(1, 16, 40, 37, 8, 5, 5, 1, 1, 2, 2);
+        test_cpu_conv_matches_reference(1, 1, 6, 5, 2, 3, 3, 1, 1, 0, 1);
+    }
+
+// ----------------------------------------------------------------------------------------
+
+    // cpu::mish and cpu::smelu as plain loops: their vectorised forms must give these bytes.
+
+    float scalar_mish(float x)
+    {
+#ifdef DLIB_USE_FMATH
+        const auto e = fmath::exp(x);
+#else
+        const auto e = std::exp(x);
+#endif
+        const auto delta = 2*e + e*e + 2;
+        return x - 2*x/delta;
+    }
+
+    float scalar_smelu(float x, float beta)
+    {
+        if (x >= beta)
+            return x;
+        else if (x <= -beta)
+            return 0;
+        else
+            return (x + beta) * (x + beta) / (4 * beta);
+    }
+
+    // The same bits, or NaN for NaN
+    bool same_float(float expected, float actual)
+    {
+        if (std::isnan(expected))
+            return std::isnan(actual);
+        return std::memcmp(&expected, &actual, sizeof(float)) == 0;
+    }
+
+    template <typename Activation, typename Scalar>
+    size_t count_activation_differences(const std::vector<float>& inputs, Activation activation, Scalar scalar)
+    {
+        resizable_tensor src(1, 1, 1, inputs.size()), dest;
+        std::copy(inputs.begin(), inputs.end(), src.host());
+        dest.copy_size(src);
+        activation(dest, src);
+        size_t differences = 0;
+        for (size_t i = 0; i < inputs.size(); ++i)
+        {
+            if (!same_float(scalar(inputs[i]), dest.host()[i]))
+            {
+                if (++differences <= 5)
+                    dlog << LERROR << std::setprecision(9) << "input " << inputs[i] << ": expected " << scalar(inputs[i]) << ", got " << dest.host()[i];
+            }
+        }
+        return differences;
+    }
+
+    void test_cpu_activations_match_scalar()
+    {
+        print_spinner();
+        // smelu divides by 4*beta: exactly for beta 1, with rounding for 0.7
+        const float beta = 1;
+        const float other_beta = 0.7f;
+        const float inf = std::numeric_limits<float>::infinity();
+        std::vector<float> inputs = {
+            0.f, -0.f,
+            std::numeric_limits<float>::denorm_min(), -std::numeric_limits<float>::denorm_min(),
+            std::numeric_limits<float>::min(), -std::numeric_limits<float>::min(),
+            std::numeric_limits<float>::max(), std::numeric_limits<float>::lowest(),
+            inf, -inf, std::numeric_limits<float>::quiet_NaN(),
+            beta, -beta, std::nextafter(beta, inf), std::nextafter(beta, -inf),
+            std::nextafter(-beta, inf), std::nextafter(-beta, -inf),
+            other_beta, -other_beta, std::nextafter(-other_beta, inf),
+        };
+#ifdef DLIB_USE_FMATH
+        // where fmath::exp clamps its argument
+        const auto& ev = fmath::local::C<>::expVar;
+        for (const float limit : {ev.maxX[0], ev.minX[0]})
+            for (const float x : {limit, std::nextafter(limit, inf), std::nextafter(limit, -inf)})
+                inputs.push_back(x);
+#endif
+        // a dense sample of the range where the activations bend, and values far out
+        for (int i = -200000; i <= 200000; ++i)
+            inputs.push_back(i * 0.0001f);
+        dlib::rand rnd(42);
+        for (int i = 0; i < 100000; ++i)
+            inputs.push_back(static_cast<float>(rnd.get_random_gaussian() * 30));
+
+        // every length up to two vectors and a tail, so that the scalar remainder runs too
+        for (size_t length = 1; length <= 17; ++length)
+        {
+            const std::vector<float> head(inputs.begin(), inputs.begin() + length);
+            DLIB_TEST(count_activation_differences(head, cpu::mish, scalar_mish) == 0);
+        }
+        DLIB_TEST(count_activation_differences(inputs, cpu::mish, scalar_mish) == 0);
+
+        for (const float b : {beta, other_beta, 0.25f})
+        {
+            const auto smelu = [b](tensor& dest, const tensor& src) { cpu::smelu(dest, src, b); };
+            const auto reference = [b](float x) { return scalar_smelu(x, b); };
+            for (size_t length = 1; length <= 17; ++length)
+            {
+                const std::vector<float> head(inputs.begin(), inputs.begin() + length);
+                DLIB_TEST(count_activation_differences(head, smelu, reference) == 0);
+            }
+            DLIB_TEST(count_activation_differences(inputs, smelu, reference) == 0);
+        }
+    }
+
+    // Every float value. Too slow for every test run, so it runs only when asked for:
+    // DLIB_TEST_EXHAUSTIVE_ACTIVATIONS=1 dtest --test_dnn
+    void test_cpu_activations_exhaustive()
+    {
+        const char* const enabled = std::getenv("DLIB_TEST_EXHAUSTIVE_ACTIVATIONS");
+        if (enabled == nullptr || std::string(enabled) != "1")
+            return;
+
+        const size_t chunk = 1 << 22;
+        resizable_tensor src(1, 1, 1, chunk), mish_dest, smelu_dest, other_smelu_dest;
+        mish_dest.copy_size(src);
+        smelu_dest.copy_size(src);
+        other_smelu_dest.copy_size(src);
+        const float beta = 1;
+        const float other_beta = 0.7f;
+        unsigned long long compared = 0, mish_differences = 0, smelu_differences = 0;
+        for (unsigned long long first = 0; first < (1ull << 32); first += chunk)
+        {
+            print_spinner();
+            float* const s = src.host();
+            for (size_t i = 0; i < chunk; ++i)
+            {
+                const auto bits = static_cast<uint32_t>(first + i);
+                std::memcpy(&s[i], &bits, sizeof(float));
+            }
+            cpu::mish(mish_dest, src);
+            cpu::smelu(smelu_dest, src, beta);
+            cpu::smelu(other_smelu_dest, src, other_beta);
+            const float* const m = mish_dest.host();
+            const float* const sm = smelu_dest.host();
+            const float* const osm = other_smelu_dest.host();
+            for (size_t i = 0; i < chunk; ++i)
+            {
+                if (std::isnan(s[i]))
+                    continue;
+                ++compared;
+                mish_differences += !same_float(scalar_mish(s[i]), m[i]);
+                smelu_differences += !same_float(scalar_smelu(s[i], beta), sm[i]);
+                smelu_differences += !same_float(scalar_smelu(s[i], other_beta), osm[i]);
+            }
+        }
+        std::cout << "\nexhaustive activations: compared " << compared << " non-NaN floats, mish differs in "
+                  << mish_differences << ", smelu (beta 1 and 0.7) in " << smelu_differences << std::endl;
+        DLIB_TEST(compared == (1ull << 32) - 2*((1ull << 23) - 1));
+        DLIB_TEST(mish_differences == 0);
+        DLIB_TEST(smelu_differences == 0);
+    }
+
+// ----------------------------------------------------------------------------------------
+
     class dnn_tester : public tester
     {
     public:
@@ -4634,6 +4959,9 @@ namespace
 
         void perform_test()
         {
+            test_cpu_conv_matches_reference();
+            test_cpu_activations_match_scalar();
+
             dlog << LINFO << "NOW RUNNING TESTS WITH set_dnn_prefer_fastest_algorithms()";
             set_dnn_prefer_fastest_algorithms();
             run_tests();
@@ -4641,6 +4969,8 @@ namespace
             dlog << LINFO << "NOW RUNNING TESTS WITH set_dnn_prefer_smallest_algorithms()";
             set_dnn_prefer_smallest_algorithms();
             run_tests();
+
+            test_cpu_activations_exhaustive();
 
 
             {
