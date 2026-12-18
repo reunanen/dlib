@@ -22,6 +22,9 @@ namespace dlib
     void set_dnn_prefer_smallest_algorithms();
     bool dnn_choose_algorithms_per_input_shape();
     void set_dnn_choose_algorithms_per_input_shape(bool choose_per_input_shape);
+    size_t dnn_conv_band_floats();
+    void set_dnn_conv_band_floats(size_t band_floats);
+    constexpr size_t recommended_dnn_conv_band_floats = 128*1024;
 }
 
 namespace dlib { namespace tt

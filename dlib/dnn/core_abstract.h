@@ -218,6 +218,41 @@ namespace dlib
               remembers the algorithms of its most recently used shapes only.
     !*/
 
+    size_t dnn_conv_band_floats(
+    );
+    /*!
+        ensures
+            - Returns the size, in floats of im2col matrix, of the bands of output pixels the
+              CPU convolution works in, or 0 if it does not work in bands.
+            - On program startup this function will default to 0.  Then the CPU convolution
+              builds and multiplies each sample's whole im2col matrix at once.
+    !*/
+
+    void set_dnn_conv_band_floats(
+        size_t band_floats
+    );
+    /*!
+        ensures
+            - #dnn_conv_band_floats() == band_floats
+            - When band_floats > 0, the CPU convolution takes the output pixels of each sample
+              in bands, so that a band's part of the im2col matrix stays in cache.  This covers
+              tensor_conv's forward pass and its get_gradient_for_data(), which cont_ also runs
+              in its forward pass.
+            - A band is a whole number of 192-pixel units, at least one, and never splits the
+              channels.  Its im2col part is about band_floats floats, but a layer with more
+              than band_floats/192 filter taps gets bands larger than that.
+            - The sums then run in another order, so the results differ from those with 0 by
+              floating-point rounding.
+            - Only the CPU convolution reads this setting; cuDNN ignores it.
+            - Each convolution reads the setting once, as it starts.  Set it before any
+              convolution runs, so that all of a network's outputs come from the same path.
+    !*/
+
+    constexpr size_t recommended_dnn_conv_band_floats = 128*1024;
+    /*!
+        A suggested value for set_dnn_conv_band_floats(): 512 KB of im2col per band.
+    !*/
+
 // ----------------------------------------------------------------------------------------
 
     template <
